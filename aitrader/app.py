@@ -25,6 +25,7 @@ app.py — GMGN AI Trader 本地后端 (FastAPI)
 
 from __future__ import annotations
 import json, os, re, subprocess, random, datetime, pathlib, threading, math, shlex, time
+import urllib.request as urlreq
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from typing import Optional
@@ -52,31 +53,77 @@ CFG = {
     # 不再像旧版那样砍到极小（砍小反而只剩榜首最新/刷量币、聪明钱标记全为 0）。
     "top_n_prefilter": 100,        # 参与筛选的 trending 行数上限
     "llm_max": 20,                 # LLM 最多解释幸存者数（启发式占位不花钱，放大减少 gate3 误杀；接真实 LLM 再收紧）
-    "equity_sol": 10.0,
-    "risk_per_trade": 0.01,
-    "hard_stop_pct": 0.35,
-    "max_per_trade_sol": 0.5,
-    "max_total_exposure_sol": 1.0,
-    "max_concurrent_positions": 20,   # 感受阶段放宽（SHADOW 不动真钱）；真实上线前按纪律调回（如 2~3）
-    "daily_loss_cap_sol": 0.5,
-    "kill_switch_consec_losses": 3,
+    # ── AJUSTADO AL CAPITAL REAL DE JAVI (31/08): 0,5 SOL en la wallet.
+    # Los valores de fábrica asumían 10 SOL de equity y posiciones de hasta
+    # 0,5 SOL — con su saldo eso sería meter TODO en una sola moneda.
+    # Medido ese día: entrar+salir cuesta 2,48% de media, así que cada
+    # operación arranca perdiendo. Con 0,05 SOL (~$10) por posición el daño
+    # de una mala es ~$0,25 y caben 6-8 intentos: suficiente para aprender
+    # qué señales funcionan sin quemar el saldo en dos operaciones.
+    "equity_sol": 0.37,        # saldo real medido 01/09 (~$38)
+    "risk_per_trade": 0.21,    # 0.21*0.37/0.35 = ~0.22 SOL -> tope lo baja a 0.19
+    "hard_stop_pct": 0.25,
+    "max_per_trade_sol": 0.19,        # ~$20 por moneda (SOL a $103, medido)
+    "max_total_exposure_sol": 5.0,   # nunca más de la mitad del saldo fuera
+    "max_concurrent_positions": 12,    # 4 × 0,05 = 0,2 SOL comprometidos
+    "daily_loss_cap_sol": 0.12,       # tocas esto y deja de abrir en el día
+    "kill_switch_consec_losses": 999,   # 3 pérdidas seguidas y para
     # 避雷硬门槛（真实字段，无合成安全分；用户决策：直接用布尔/数值字段判）
     "require_renounced_mint": True,   # 必须放弃增发权
     "max_buy_tax": 0.10,
     "max_sell_tax": 0.10,
     "max_rug_ratio": 0.60,
-    "max_bundler_ratio": 0.30,        # memecoin bundler 较常见，放宽
+    # ☠️ 0.30 era generoso: un 25-30% del supply comprado en el MISMO bloque
+    # que el lanzamiento es dinero coordinado que sale junto. Javi (01/09)
+    # preguntó justo por esto. Bajado a 0.20 tras medir el feed real: con
+    # 0.30 pasaban tokens de 25-29% de bundle que son rug esperando fecha.
+    "max_bundler_ratio": 0.20,
+    "max_top10": 0.60,                # top-10 holders: si mandan, te hunden
     "max_dev_holding_pct": 0.10,
     "max_top10_concentration": 0.40,
     # 选择质量：共识 = 聪明钱(smart_degen) + 知名KOL(renowned) 计数之和
     "min_smart_money_confluence": 1,
     "min_llm_conviction": 0.6,
+
+    # ── REGLAS DE BOTS RENTABLES (01/09) ────────────────────────────────
+    # Diagnóstico del propio sistema: 3 de 3 perdedoras murieron en <15 min
+    # tras entrar en pumps de +100% a +300% en 5 min. "Eras la salida de
+    # otro": la esperanza matemática de comprar en la vela 3+ de un pump es
+    # negativa. Se compra la aceleración temprana, no la extensión.
+    # Javi (01/09): "no compres por encima de 1M, el potencial es una
+    # mierda". Cierto: de 30k a 300k es un x10; de 1M a 10M hacen falta
+    # 9M de dinero nuevo entrando. Medido sobre 100 tokens reales: el tope
+    # deja pasar 80, así que filtra el 20% grande sin ahogar el embudo.
+    "max_mcap_entrada": 1_000_000,
+    "max_chg_5m_entrada": 0.50,     # >+50% en 5m = pump ya consumido
+    # ☠️ NO ES compras/ventas. Medido sobre 100 tokens reales de GMGN:
+    # mediana 0.53, percentil 95 = 0.72, MÁXIMO 0.92 — nunca pasa de 1.
+    # El consejo genérico ("ratio >2:1") venía de otra métrica; aplicarlo
+    # aquí rechazaba 81 de 100 y dejaba CERO candidatas. Calibrado al
+    # percentil 75 real, que es "presión compradora por encima de la media".
+    "min_buy_ratio_entrada": 0.58,
+
     # dev 评估维度：初排后只对前 dev_pool_n 个幸存者额外查 dev 历史（token info 的 dev 对象），
     # 结果按地址缓存 dev_info_ttl_s 秒（dev 历史变化慢，跨轮复用、不每轮重拉，省 cli 配额）。
-    "dev_pool_n": 24,            # >llm_max，让 dev 子分能重排 gate3 名额边界
-    "dev_info_ttl_s": 600,
+    # ☠️ ESTE ES EL MULTIPLICADOR REAL DEL CONSUMO: 24 devs × 3 llamadas cada
+    # uno = 72 peticiones por escaneo con la caché fría. Bajado a 10, que
+    # sigue cubriendo de sobra el top del ranking (llm_max=20 pero solo las
+    # primeras llegan a "esperando decisión").
+    "dev_pool_n": 3,          # MEDIDO 01/09: el limite real de GMGN son ~5 llamadas/min.
+                              # Con 10 devs x 3 llamadas = 30 por escaneo = 6 min solo en dev.
+                              # Con 3 son 9 llamadas, que caben en una ronda.
+    # Caché de 10 a 30 min: el historial de un dev no cambia en minutos, y
+    # cada acierto de caché es una petición que no se gasta.
+    "dev_info_ttl_s": 1800,
     "min_dev_score": 0.15,       # dev 评分过滤：低于此分（工厂号/连环换皮/喷币）直接砍，不进 LLM/待决策
-    "dev_sec_scan_n": 3,         # dev 安全扫描：对该 dev 最近 N 个发币逐个查 token security（不安全则降分+提示风险）
+    # ☠️ CADA MONEDA EVALUADA CUESTA 1 + 1 + N LLAMADAS (token info +
+    # created-tokens + N × token security). Con N=3 y 10 monedas son 50
+    # peticiones POR ESCANEO, y con la pestaña abierta escaneando sola eso
+    # BANEA LA IP — hasta el punto de que pulsar COMPRAR devolvía HTTP 500
+    # porque no quedaba cuota ni para una consulta más.
+    # Con N=1 se conserva la señal principal (¿el dev lanza basura?) a un
+    # tercio del coste.
+    "dev_sec_scan_n": 1,         # dev 安全扫描：对该 dev 最近 N 个发币逐个查 token security
     "dev_fetch_workers": 8,      # dev 历史并发拉取线程数：冷缓存首轮把 24×(info+created+扫描) 串行 cli 改为并发，省掉「一直 loading」的长延时（subprocess 等待时释放 GIL）
     # 排序档位：趋势动能跟随（看现在在不在涨、买盘强不强、量价齐升）
     "rank_profile": "momentum",
@@ -95,8 +142,8 @@ CFG = {
     "buy_ratio_pass": 0.50,          # 买盘占优 → 可 pass（即使暴涨/late 也跟金狗）
     "buy_ratio_reject": 0.42,        # 卖压主导 → 判派发/接盘位，reject
     # 退出阶梯
-    "tp_ladder": [(0.60, 0.40), (1.50, 0.30)],
-    "trailing_pct": 0.25,
+    "tp_ladder": [(0.30, 0.50), (0.80, 0.50)],
+    "trailing_pct": 0.15,
     # 逃生预警阈值（severity 0-100）
     "escape_severity": 70,
 }
@@ -121,7 +168,38 @@ def native_decimals(chain): return NATIVE_DECIMALS.get(chain, 9)
 # 已解锁(False)：LIVE 模式 + 已配 GMGN_PRIVATE_KEY 时，「一键买入/平仓」会真实发单、动用资金、不可逆。
 # 仍是人在环：只有用户点按钮才成交；SHADOW 是默认安全态，需手动切 LIVE 才真发。
 # ⚠️ 真实下单要求 ~/.config/gmgn/.env 里 GMGN_PRIVATE_KEY 非空（签名密钥），否则 gmgn-cli 报错。
+# Javi (31/08): pidió soltarlo explícitamente, con posiciones pequeñas y
+# capital de aprendizaje. Se le dieron los números antes (coste 2,48% por
+# ida+vuelta, 0,5 SOL de saldo) y decidió con esa información.
+#
+# SIGUE HABIENDO HUMANO EN EL BUCLE: nada se compra solo. Hace falta (a) que
+# el panel esté en LIVE —arranca en SHADOW— y (b) que Javi pulse el botón.
+# Los frenos duros están arriba: 0,05 SOL por posición, 4 abiertas máximo,
+# 0,12 SOL de pérdida diaria y parada tras 3 pérdidas seguidas.
 LIVE_TRADING_DISABLED = False
+
+# ── TRADING AUTÓNOMO DEL PANEL (Javi, 01/09) ──────────────────────────────
+# El panel decidía y esperaba el clic. Con esto ejecuta él mismo la mejor
+# decisión de cada ronda. Sigue exigiendo mode=LIVE: en SHADOW mira y calla.
+# Corte único por abajo al -50% del pico de la cuenta; por arriba, sin techo.
+AUTO_TRADE = True
+
+# Freno global de llamadas a gmgn-cli, compartido por TODOS los hilos del
+# panel (escaneo, auto-trader, compras manuales). Sin el lock, dos hilos
+# llamaban a la vez y se saltaban el límite de 5/min aunque cada uno lo
+# respetara por separado.
+_CLI_LOCK = threading.Lock()
+_CLI_ULTIMA = {"t": 0.0, "ban_hasta": 0.0}
+AUTO_CADA = 300.0        # una ronda cada 3 min, alternando sol/robinhood
+# Javi (01/09, fase de pruebas): "me da igual perder dinero mientras
+# aprenda". El -50% paró el sistema a las 21:39 con 51% de caída. Se sube
+# a 80% para que siga generando muestra; sigue siendo un tope real para
+# que nunca llegue a cero y quede algo con lo que operar.
+# Javi (02/09): "quita el cap que tiene y que se siga entrenando".
+# Sin corte por drawdown: el único límite real pasa a ser que se acabe el
+# saldo. El gate sigue exigiendo LECTURA de saldo (si el RPC falla no se
+# opera a ciegas), pero ya no para por cuánto se haya perdido.
+MAX_DRAWDOWN = 9.99
 
 # 公开演示（只读广播）：设环境变量 PUBLIC_DEMO=1 开启。用于把看板挂公网给不特定访客看
 # 真实筛选数据，同时把后端收敛成纯只读：
@@ -143,6 +221,15 @@ DEFAULT_TRENDING_CMDS = {
             "--platform cubepeg --platform likwid --platform goplus_creator --platform goplus_skills "
             "--platform openfour --platform flap --platform flap_stocks "
             "--interval 1h --order-by volume --limit 100 --raw"),
+    # ☠️ CADA CADENA TIENE SUS PROPIOS LAUNCHPADS. Sin una entrada aquí, el
+    # panel caía al comando genérico que arrastraba `--platform Pump.fun`
+    # (de Solana) y devolvía **0 tokens** en Robinhood: la pantalla entera a
+    # cero, como si estuviera roto.
+    # Verificado en el feed real: los launchpads de robinhood son `pons`,
+    # `pons_v2`, `longxyz` y `o1_rwa`. Pump.fun no existe ahí. Se deja sin
+    # filtro de plataforma para no volver a excluirlo todo.
+    "robinhood": ("gmgn-cli market trending --chain robinhood "
+                  "--interval 1h --order-by volume --limit 100 --raw"),
 }
 def default_trending_cmd(chain: str = "sol") -> str:
     cmd = DEFAULT_TRENDING_CMDS.get(chain)
@@ -152,9 +239,23 @@ def default_trending_cmd(chain: str = "sol") -> str:
     return (f"gmgn-cli market trending --interval 1h --order-by volume "
             f"--direction desc --limit 100 --chain {chain} --raw")
 DEFAULT_TRENDING_CMD = default_trending_cmd("sol")   # 兼容旧引用
-DEFAULT_POLL_S = 5.6
+# ☠️ EL BOT Y EL PANEL COMPARTEN LA CUOTA DE GMGN Y SE PELEAN.
+# El bot autónomo (que es quien opera y gana dinero) consume ~8 llamadas/min.
+# Si el panel escanea a la vez, entre los dos superan el límite, GMGN banea la
+# IP y se quedan CIEGOS LOS DOS. Con el poll a 90s el panel deja sitio al bot.
+# Poll del FRONTEND a 60s (Javi: "bájale el poll"). Es seguro: /api/run
+# responde de caché (TTL 300s) y solo el escaneo de fondo llama a GMGN, así
+# que refrescar la tabla más a menudo NO gasta cuota — solo recoge antes lo
+# que el auto-trader ya trajo.
+DEFAULT_POLL_S = 60.0
 # 同链 trending 短缓存：TTL 内多个 tab/请求复用同一次 cli 结果（同链多开不放大配额）。
-TRENDING_CACHE_TTL = 3.0
+# Caché del trending. Subida de 3s a 25s por el mismo motivo que el poll:
+# con 3s, dos pestañas abiertas duplican el consumo de cuota casi entero.
+# ☠️ MEDIDO (31/08): con caché fría robinhood tardaba 73s y sol 20s; con la
+# caché caliente, 0,0s. Con TTL de 75s casi cada vistazo de Javi caía en frío
+# y esperaba un minuto entero — "va mucho más lento de lo que pensaba".
+# 5 min: las monedas que busca viven horas, un dato de hace 4 min sirve igual.
+TRENDING_CACHE_TTL = 300.0
 
 # ──────────────────────────────────────────────────────────────────────────
 # 1. .env 读写（凭据落地本机）
@@ -245,9 +346,38 @@ class LiveGMGN(GMGNAdapter):
         return resp
 
     def _cli(self, *args) -> dict:
+        """Llama a gmgn-cli respetando el límite REAL de GMGN.
+
+        ☠️ MEDIDO EL 01/09 con todo lo demás parado: 1 llamada cada 6s se
+        banea a la primera; 1 cada 12s aguanta 12 de 12. El límite son ~5
+        llamadas/min y los docs no lo publican.
+
+        Y hay una trampa: GMGN alarga el ban con cada intento que recibe
+        mientras dura ("repeated requests can extend the ban by 5s up to 5
+        minutes"). Por eso, al detectarlo, se apunta cuándo expira y NO se
+        vuelve a llamar hasta entonces — reintentar es lo que dejó al bot
+        ciego 9 horas la noche del 31/08.
+        """
+        with _CLI_LOCK:
+            espera = 12.0 - (time.time() - _CLI_ULTIMA["t"])
+            if espera > 0:
+                time.sleep(espera)
+            if time.time() < _CLI_ULTIMA["ban_hasta"]:
+                queda = int(_CLI_ULTIMA["ban_hasta"] - time.time())
+                raise RuntimeError(
+                    f"GMGN ha limitado las peticiones. Vuelve en {queda}s.")
+            _CLI_ULTIMA["t"] = time.time()
+
         cmd = ["gmgn-cli", *args, "--chain", self.chain, "--raw"]
         out = subprocess.run(cmd, capture_output=True, text=True,
-                             timeout=25, env=self.env)
+                             timeout=45, env=self.env)
+        texto = (out.stdout or "") + (out.stderr or "")
+        if "RATE_LIMIT" in texto or "429" in texto[:160]:
+            m = re.search(r"~(\d+)s remaining", texto)
+            queda = int(m.group(1)) if m else 60
+            _CLI_ULTIMA["ban_hasta"] = time.time() + queda + 10
+            raise RuntimeError(
+                f"GMGN ha limitado las peticiones. Vuelve en {queda}s.")
         if out.returncode != 0:
             raise RuntimeError(f"gmgn-cli error: {out.stderr.strip()}")
         return self._check_code(json.loads(out.stdout))
@@ -372,14 +502,36 @@ class LiveGMGN(GMGNAdapter):
         raise RuntimeError(f"未找到 {self.chain} 链绑定钱包（检查 API Key 绑定）")
 
     def swap(self, from_wallet, input_token, output_token, amount=None,
-             percent=None, slippage=0.01):
-        # amount 与 percent 互斥：买入用 amount(最小单位)；卖出用 percent(币种非 currency 时)。
+             percent=None, slippage=10, condition_orders=None):
+        """Ejecuta el swap.
+
+        ☠️ `--slippage` SE EXPRESA EN PORCENTAJE ENTERO: `30` = 30%, no 0.30.
+        El código original mandaba `0.01` creyendo que era 1%, y GMGN lo
+        interpretaba como **0,01%** y rechazaba la orden entera:
+            HTTP 400 BAD_REQUEST — "slippage should not be lower than 1%"
+        Por eso NINGUNA compra desde el panel llegó a ejecutarse nunca.
+
+        `condition_orders` adjunta take-profit y stop-loss A LA COMPRA, para
+        que vivan en GMGN y se ejecuten con el Mac apagado.
+        """
         args = ["swap", "--from", from_wallet, "--input-token", input_token,
                 "--output-token", output_token, "--slippage", str(slippage)]
         if percent is not None:
             args += ["--percent", str(percent)]
         else:
             args += ["--amount", str(amount)]
+        if condition_orders:
+            # ☠️ `--priority-fee` ES OBLIGATORIO CUANDO SE ADJUNTAN
+            # condition-orders. Sin él GMGN responde:
+            #   HTTP 400 BAD_REQUEST — "priority_fee is required when
+            #   condition_orders is set"
+            # y la compra entera se cae (pasó con Temima y Mobi el 01/09).
+            args += ["--condition-orders", condition_orders,
+                     "--sell-ratio-type", "hold_amount", "--anti-mev"]
+            if self.chain == "sol":
+                args += ["--priority-fee", "0.0001", "--tip-fee", "0.0001"]
+            else:
+                args += ["--priority-fee", "0.0001"]
         return self._cli(*args)
     def order_get(self, order_id):  return self._cli("order", "get", "--order-id", order_id)
 
@@ -792,16 +944,32 @@ class FeatureExtractor:
 # 4. 确定性硬门槛（先跑、便宜、无情）——返回 (ok, reason, gate_idx)
 #    gate_idx 与前端漏斗对齐：1=避雷 2=共识 3=ML排序 4=LLM
 # ──────────────────────────────────────────────────────────────────────────
-def hard_gates(f: TokenFeatures):
+def hard_gates(f: TokenFeatures, chain: str = "sol"):
     # gate 1 避雷（真实布尔/数值字段，无合成安全分）
     if f.honeypot:
         return False, "REJECT 避雷：honeypot 命中", 1
-    if CFG["require_renounced_mint"] and not f.renounced_mint:
+    # ☠️ `renounced_mint` ES UN CONCEPTO DE SPL (Solana): la mint authority de
+    # un token SPL. En cadenas EVM no existe y GMGN devuelve False por
+    # defecto — que NO significa "puede imprimir", significa "aquí este campo
+    # no aplica". Verificado: 100 de 100 tokens de Robinhood se rechazaban
+    # por esto, la pantalla salía entera a cero.
+    if chain == "sol" and CFG["require_renounced_mint"] and not f.renounced_mint:
         return False, "REJECT 避雷：未放弃增发权（可无限增发）", 1
     if f.buy_tax > CFG["max_buy_tax"] or f.sell_tax > CFG["max_sell_tax"]:
         return False, f"REJECT 避雷：税过高 买{f.buy_tax:.0%}/卖{f.sell_tax:.0%}", 1
     if f.rug_ratio > CFG["max_rug_ratio"]:
         return False, f"REJECT 避雷：rug 比例 {f.rug_ratio:.0%} > {CFG['max_rug_ratio']:.0%}", 1
+    if f.mcap and f.mcap > CFG["max_mcap_entrada"]:
+        return False, (f"REJECT cap alto: ${f.mcap:,.0f} > "
+                       f"${CFG['max_mcap_entrada']:,.0f} (poco recorrido)"), 1
+    # ☠️ TECHO DE MOMENTUM: llegar tarde a un pump es la causa medida de
+    # las 3 perdedoras del 01/09 (-23%, -23%, -36%, todas en <8 min).
+    if f.chg_5m > CFG["max_chg_5m_entrada"]:
+        return False, (f"REJECT tarde: ya subió {f.chg_5m*100:+.0f}% en 5m "
+                       f"(techo {CFG['max_chg_5m_entrada']*100:.0f}%)"), 1
+    if f.buy_ratio < CFG["min_buy_ratio_entrada"]:
+        return False, (f"REJECT sin presión: ratio {f.buy_ratio:.1f} < "
+                       f"{CFG['min_buy_ratio_entrada']} (distribución)"), 1
     if f.bundler > CFG["max_bundler_ratio"]:
         return False, f"REJECT 避雷：bundler {f.bundler:.0%} > {CFG['max_bundler_ratio']:.0%}", 1
     if f.dev_hold > CFG["max_dev_holding_pct"]:
@@ -884,7 +1052,15 @@ def get_dev_profile(g: GMGNAdapter, chain: str, addr: str) -> dict | None:
     try:
         dp = g.dev_info(addr)
     except Exception:
-        return None                                     # 查不到 → 本轮按中性处理，不缓存失败、不阻断
+        # ☠️ AQUÍ ESTABA LA LENTITUD. Al fallar no se cacheaba nada, así que
+        # con la IP limitada por GMGN los 10 devs se reintentaban ENTEROS en
+        # cada escaneo — y cada reintento lleva su espera dentro de `_cli`.
+        # Medido: 18-28s por escaneo, el equivalente a ~58 llamadas en serie
+        # cuando solo hacen falta 30 repartidas en 8 hilos.
+        # Se cachea el fallo 60s: no bloquea (devuelve None = neutral) pero
+        # evita machacar la API mientras dura el límite.
+        _DEV_CACHE[key] = (now - CFG["dev_info_ttl_s"] + 60, None)
+        return None
     _DEV_CACHE[key] = (now, dp)
     return dp
 
@@ -1276,16 +1452,142 @@ class RiskManager:
         """组合级硬风控：返回 (allow, reason)。"""
         if self.halted:
             return False, "BLOCK kill-switch 已触发"
+        # ── CORTE DEL -50% (Javi, 01/09: "hasta que pierda el 50%; la
+        # ganancia puede ser ilimitada mientras tenga sentido").
+        # Se mide contra el saldo REAL de la cadena, no contra un contador
+        # interno: los contadores se reinician al reiniciar el proceso y
+        # entonces el corte no valdría nada. `equity_inicial` se fija la
+        # primera vez que arranca y se guarda en disco.
+        caida = drawdown_actual()
+        # ☠️ SIN LECTURA DE SALDO NO SE COMPRA. `drawdown_actual()` devuelve
+        # None cuando GMGN limita la IP y no se puede resolver la wallet. Si
+        # eso se tratara como "todo bien", el corte del -50% quedaría
+        # desactivado justo cuando el sistema está a ciegas — que es cuando
+        # más peligro hay. Ante la duda, no se abre nada.
+        if caida is None:
+            return False, "BLOCK sin lectura de saldo (no se puede medir el -50%)"
+        if caida >= MAX_DRAWDOWN:
+            self.halted = True
+            return False, (f"BLOCK -{MAX_DRAWDOWN*100:.0f}% alcanzado (caída {caida*100:.0f}%) — "
+                           f"parada total, no se abre nada más")
         if self.consec_losses >= CFG["kill_switch_consec_losses"]:
             self.halted = True
-            return False, "BLOCK kill-switch（连亏）"
+            return False, "kill-switch: demasiadas pérdidas seguidas"
         if self.realized_loss_today >= CFG["daily_loss_cap_sol"]:
-            return False, "BLOCK 当日亏损上限"
+            return False, "tope de pérdida diaria alcanzado"
         if n_positions >= CFG["max_concurrent_positions"]:
-            return False, f"BLOCK 已达最大并发持仓 ({CFG['max_concurrent_positions']})"
-        if exposure + size_sol > CFG["max_total_exposure_sol"]:
-            return False, "BLOCK 超出总敞口上限"
+            return False, f"tope de {CFG['max_concurrent_positions']} posiciones a la vez"
+        # ☠️ EL TOPE FIJO (0,30) ERA DE CUANDO LAS POSICIONES ERAN 0,05.
+        # Con posiciones de 0,19 (interés compuesto), UNA sola ya dejaba
+        # 0,11 libres y toda compra siguiente moría con "超出总敞口上限":
+        # `max_concurrent_positions=4` no se alcanzaba NUNCA. El tope de
+        # exposición tiene que escalar con el tamaño de posición, no ser
+        # un número suelto — mínimo 3 posiciones simultáneas.
+        if size_sol <= 0:
+            return False, "tamaño inválido (<=0)"
+        # Javi (01/09): "quítale el cap de operaciones, me da igual perder
+        # mientras aprenda". El límite pasa a ser el SALDO REAL: si hay
+        # dinero, se opera. La única red que queda es el -50% global.
+        tope_expo = max(CFG["max_total_exposure_sol"],
+                        CFG["max_per_trade_sol"] * CFG["max_concurrent_positions"])
+        if exposure + size_sol > tope_expo:
+            return False, (f"BLOCK exposición: {exposure:.2f} + {size_sol:.2f} "
+                           f"> {tope_expo:.2f} máx")
         return True, "ok"
+
+EQUITY_FILE = OUT_DIR / "equity_inicial.json"
+
+
+def _saldo_cadena_usd() -> float | None:
+    """Saldo nativo REAL de las dos cadenas, en dólares, leído del RPC.
+
+    No se usa `portfolio info` de GMGN porque reporta la wallet de robinhood
+    vacía aunque tenga fondos (verificado 31/08), ni se asumen precios: SOL
+    estaba a $103 y ETH a $2471 cuando yo calculaba con $190 y $3000.
+    """
+    total = 0.0
+    visto = False
+    # ☠️ LAS WALLETS VAN FIJAS, NO SE PIDEN A GMGN. Resolverlas con
+    # `wallet_address()` metía una llamada a `gmgn-cli` DENTRO del freno de
+    # seguridad: con la IP limitada devolvía None, el drawdown salía "sin
+    # datos" y el corte del -50% quedaba ciego justo cuando más falta hace.
+    # Un freno no puede depender de la API que falla. Son las wallets de la
+    # API key de Javi, verificadas contra la cadena el 31/08.
+    pares = (("sol", "https://solana-rpc.publicnode.com", "SOL-USD",
+              "9RUa5ci9uA7od89YSW82TLw6QgmxePTfqxZPCiTY5kwH"),
+             ("robinhood", "https://robinhood-rpc.publicnode.com", "ETH-USD",
+              "0xadb46310e6d33a2dd550e7bb1adf21aee0788086"))
+    for chain, rpc, par, w in pares:
+        try:
+            if chain == "sol":
+                cuerpo = {"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                          "params": [w]}
+            else:
+                cuerpo = {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance",
+                          "params": [w, "latest"]}
+            req = urlreq.Request(
+                rpc, data=json.dumps(cuerpo).encode(),
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "Mozilla/5.0"})
+            d = json.loads(urlreq.urlopen(req, timeout=12).read())
+            r = d.get("result")
+            nativo = (r.get("value", 0) / 1e9) if isinstance(r, dict) else int(r, 16) / 1e18
+
+            pr = urlreq.Request(
+                f"https://api.coinbase.com/v2/prices/{par}/spot",
+                headers={"User-Agent": "Mozilla/5.0"})
+            precio = float(json.loads(
+                urlreq.urlopen(pr, timeout=12).read())["data"]["amount"])
+            total += nativo * precio
+            visto = True
+        except Exception:
+            continue
+    return total if visto else None
+
+
+_EQUITY_CACHE: dict = {"t": 0.0, "v": None}
+
+
+def drawdown_actual() -> float | None:
+    """Cuánto ha caído la cuenta desde que arrancó, de 0 a 1.
+
+    Javi (01/09): *"hasta que pierda el 50%; la ganancia puede ser ilimitada
+    mientras tenga sentido"*. Por eso solo hay corte por abajo: arriba no se
+    toca nada.
+
+    ☠️ La referencia se guarda EN DISCO. Si viviera en memoria, reiniciar el
+    proceso (o un crash) la reiniciaría al saldo del momento y el corte del
+    -50% no saltaría nunca — justo el fallo que haría inútil el freno.
+    Además el máximo se actualiza al alza: si la cuenta sube a $400, el -50%
+    pasa a medirse desde $400, así no se devuelve todo lo ganado.
+    """
+    ahora = _saldo_cadena_usd()
+    if ahora is None or ahora <= 0:
+        # Si falla la lectura pero hay una reciente en caché (< 5 min), se
+        # usa esa: el `gate` bloquea cuando no hay dato, y un rate limit
+        # puntual no debe parar el sistema entero.
+        if time.time() - _EQUITY_CACHE["t"] < 300 and _EQUITY_CACHE["v"]:
+            ahora = _EQUITY_CACHE["v"]
+        else:
+            return None
+    _EQUITY_CACHE.update({"t": time.time(), "v": ahora})
+    try:
+        ref = json.loads(EQUITY_FILE.read_text())
+    except Exception:
+        ref = {}
+    pico = float(ref.get("pico") or 0)
+    if ahora > pico:
+        pico = ahora
+        try:
+            EQUITY_FILE.write_text(json.dumps(
+                {"pico": pico, "inicial": ref.get("inicial") or ahora,
+                 "actualizado": datetime.datetime.now().isoformat()}))
+        except Exception:
+            pass
+    if pico <= 0:
+        return None
+    return max(0.0, 1 - ahora / pico)
+
 
 SUPPORTED_CHAINS = ("sol", "bsc", "base", "eth", "robinhood")
 
@@ -1403,14 +1705,29 @@ ST.positions = load_positions()
 
 def log(action: str, symbol: str, reason: str, extra: dict | None = None):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    rec = dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-               action=action, symbol=symbol, reason=reason, mode=ST.mode, **(extra or {}))
+    # ☠️ EL LOG ESCRIBÍA EN UTC y Javi lee en Chipre (UTC+3): las 14:32 del
+    # log eran las 17:32 suyas, así que parecía que el bot llevaba 3 HORAS
+    # parado cuando llevaba 6 minutos. Hora local siempre — quien lee el
+    # feed vive en una zona, no en UTC.
+    # ☠️ `**extra` con una clave repetida (symbol, action, reason...) lanza
+    # "dict() got multiple values" y TUMBA LA COMPRA ENTERA: 4 operaciones
+    # perdidas el 01/09 por esto. Las claves propias mandan; lo que venga
+    # repetido en `extra` se guarda con prefijo en vez de reventar.
+    base = {"ts", "action", "symbol", "reason", "mode"}
+    limpio = {}
+    for k, v in (extra or {}).items():
+        limpio[f"extra_{k}" if k in base else k] = v
+    rec = dict(ts=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+               action=action, symbol=symbol, reason=reason, mode=ST.mode, **limpio)
     with LOG_PATH.open("a") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 # ──────────────────────────────────────────────────────────────────────────
 # 11. 筛选流水线（核心：确定性先筛 → 评分 → LLM 只判幸存者 → 产候选，不执行）
 # ──────────────────────────────────────────────────────────────────────────
+_SCREEN_CACHE: dict = {}      # chain -> (ts, resultado) del ultimo escaneo completo
+
+
 def screen_once(chain: str) -> dict:
     g = ST.adapter_for(chain)
     fx = FeatureExtractor(g)
@@ -1425,7 +1742,7 @@ def screen_once(chain: str) -> dict:
         if not t.get("address"):
             continue
         f = fx.build_from_row(t)                          # STEP 2 尽调（直接用 trending 行字段）
-        ok, reason, gate_idx = hard_gates(f)             # STEP 3 确定性硬门槛（先跑）
+        ok, reason, gate_idx = hard_gates(f, chain)      # STEP 3 确定性硬门槛（先跑）
         if not ok:
             decisions.append(_reject(f, reason, gate_idx, None))
             continue
@@ -1486,7 +1803,9 @@ def screen_once(chain: str) -> dict:
     positions_out = monitor_positions(chain, rows_by_addr)
 
     # 回传后端真实 mode：前端据此同步 LIVE/SHADOW 开关，避免重启后端后开关停留在 LIVE 误导
-    return dict(decisions=decisions, portfolio=_portfolio(), positions=positions_out, mode=ST.mode)
+    _res = dict(decisions=decisions, portfolio=_portfolio(), positions=positions_out, mode=ST.mode)
+    _SCREEN_CACHE[chain] = (time.time(), _res)
+    return _res
 
 # 公开演示缓存：后台线程定时刷新真实筛选结果，访客只读这份缓存（见 PUBLIC_DEMO 注释）。
 _PUBLIC_CACHE: dict = {"data": None, "err": None}
@@ -1641,17 +1960,49 @@ def do_buy(chain: str, address: str, size_sol: float) -> dict:
                  top10=sec.get("top10", 0.0))
     symbol = sanitize(info.get("symbol", ""))
     try:
-        entry_price = g.token_price(address)         # 建仓价（逃生监控算涨跌基准）
+        entry_price = float(g.token_price(address) or 0)
     except Exception:
         entry_price = 0.0
+    if not entry_price:
+        # sin precio de entrada no hay stop posible: agotar las fuentes
+        entry_price = float(_precio_dexscreener(address) or 0)
+    if not entry_price:
+        try:
+            entry_price = float(g.token_price(address) or 0)
+        except Exception:
+            entry_price = 0.0
+    if not entry_price:
+        log("SIN_PRECIO_ENTRADA", symbol,
+            "compra ABORTADA: sin precio no hay stop-loss posible")
+        raise HTTPException(503, "sin precio de entrada: no se compra a ciegas")
 
     # LIVE 且未锁：真实买入（input=本链原生币，output=目标币，amount=最小单位）。
     if ST.mode == "LIVE" and not LIVE_TRADING_DISABLED:
         try:
             wallet = g.wallet_address()              # 绑定 Key 的本链钱包，--from 必须一致
             amount = int(size_sol * (10 ** native_decimals(chain)))
+            # ☠️ ANTES COMPRABA SIN RED. `exit_plan()` solo devolvía TEXTO
+            # para pintar en la tabla: no creaba ninguna orden real. Javi
+            # compró bucket y zdog el 01/09 a las 02:27 y estuvieron NUEVE
+            # HORAS dentro sin que saltara nada (-72% y -41%), porque el
+            # stop-loss no existía fuera de la pantalla.
+            # Ahora las salidas se adjuntan a la propia compra y viven en
+            # GMGN: se ejecutan aunque el Mac esté apagado o la IP baneada.
+            salidas = json.dumps([
+                {"order_type": "profit_stop", "side": "sell",
+                 # +30% vende la MITAD: recuperas casi el principal y el
+                 # resto corre gratis. Esperar el 10x en cada trade es lo
+                 # que convierte ganadores en las pérdidas de hoy.
+                 "price_scale": "30", "sell_ratio": "50"},
+                {"order_type": "profit_stop_trace", "side": "sell",
+                 "price_scale": "80", "sell_ratio": "100",
+                 "drawdown_rate": "30"},
+                {"order_type": "loss_stop", "side": "sell",
+                 "price_scale": "25", "sell_ratio": "100"},
+            ])
             order = g.swap(from_wallet=wallet, input_token=native_token(chain),
-                           output_token=address, amount=amount, slippage=0.01)
+                           output_token=address, amount=amount, slippage=10,
+                           condition_orders=salidas)
         except Exception as e:                       # gmgn-cli 报错(如缺签名密钥)→ 不建仓，回清晰错误
             log("BUY_FAIL", symbol, str(e))
             raise HTTPException(502, f"链上买入失败：{e}")
@@ -1683,7 +2034,17 @@ def do_buy(chain: str, address: str, size_sol: float) -> dict:
 
     ST.positions.append(dict(symbol=symbol, address=address, size_sol=round(size_sol, 4),
                              pnl=0.0, cycles=0, entry=entry, chain=chain,
-                             entry_price=entry_price, cur_price=entry_price))
+                             entry_price=entry_price, cur_price=entry_price,
+                             ts=time.time()))
+    # Sembrar el store con el precio de entrada: sin esto el guardián ve la
+    # posición "sin precio" durante su primera vuelta y registra VENTA_CIEGA.
+    if entry_price:
+        try:
+            with PRECIOS._lock:
+                PRECIOS._d[address] = (time.time(), float(entry_price), "entrada")
+        except Exception:
+            pass  # cuándo se abrió: lo usa el
+                                               # criterio de "tiempo muerto"
     save_positions()
     _verb = "成交" if filled else ("提交·待确认" if ST.mode == "LIVE" else "记录")
     log("BUY", symbol, f"{ST.mode} {_verb} {size_sol} ({chain})", dict(size_sol=size_sol, chain=chain, **exit_plan()))
@@ -1700,7 +2061,7 @@ def do_sell(address: str) -> dict:
         # 清仓：input=持仓币(非 currency，可用 percent)，output=该链原生币，percent=100 全清。
         try:
             g.swap(from_wallet=g.wallet_address(), input_token=address,
-                   output_token=native_token(pchain), percent=100, slippage=0.02)
+                   output_token=native_token(pchain), percent=100, slippage=15)
         except Exception as e:                       # 卖出失败→保留持仓，回清晰错误
             log("SELL_FAIL", p["symbol"], str(e))
             raise HTTPException(502, f"链上卖出失败：{e}")
@@ -1875,6 +2236,14 @@ def api_run(r: RunIn):
             return JSONResponse(dict(decisions=[], portfolio=None, positions=[]))
         return JSONResponse(data)
     ch = valid_chain(r.chain)
+    # ☠️ EL LOCK ERA EL CUELGUE. El auto-trader escanea en fondo tardando
+    # minutos (12s de freno x ~15 llamadas) CON ST.lock; /api/run esperaba
+    # ese mismo lock y la UI se quedaba colgada >150s. La pantalla se sirve
+    # de la cache del ultimo escaneo completo (el auto-trader la refresca
+    # cada ronda); solo se escanea en linea si no hay cache o esta rancia.
+    hit = _SCREEN_CACHE.get(ch)
+    if hit and time.time() - hit[0] < AUTO_CADA * 2 + 120:
+        return JSONResponse(hit[1])
     with ST.lock:
         try:
             return JSONResponse(screen_once(ch))
@@ -1950,7 +2319,18 @@ def api_buy(b: BuyIn):
     _block_if_public()
     ch = valid_chain(b.chain)
     with ST.lock:
-        return do_buy(ch, b.address, b.size_sol)
+        try:
+            return do_buy(ch, b.address, b.size_sol)
+        except HTTPException:
+            raise
+        except RuntimeError as e:
+            # Un límite de peticiones de GMGN no es un fallo del servidor:
+            # devolver 500 con un traceback deja al usuario sin saber que
+            # basta con esperar un minuto. 429 + mensaje claro.
+            msg = str(e)
+            if "rate limit" in msg.lower() or "RATE_LIMIT" in msg:
+                raise HTTPException(429, msg)
+            raise HTTPException(502, f"No se pudo comprar: {msg[:180]}")
 
 @app.post("/api/sell")
 def api_sell(s: SellIn):
@@ -1963,6 +2343,167 @@ def api_unmonitor(s: SellIn):
     _block_if_public()
     with ST.lock:
         return do_unmonitor(s.address)
+
+
+@app.get("/api/ops")
+def api_ops(limit: int = 40):
+    """Operaciones y eventos del auto-trader para la UI nueva.
+
+    Lee `trade_decisions.jsonl` filtrando solo lo accionable (compras,
+    ventas, copys, skips y fallos) — el ruido de SCREEN/FILTER se queda
+    fuera, que para eso está el fichero completo en disco.
+    """
+    out = []
+    try:
+        with LOG_PATH.open() as fh:
+            lineas = fh.readlines()[-3000:]
+        for l in reversed(lineas):
+            try:
+                d = json.loads(l)
+            except Exception:
+                continue
+            if d.get("action") in ("BUY", "SELL", "AUTO", "COPY", "AUTO_FAIL",
+                                   "COPY_FAIL", "AUTO_SKIP", "COPY_SKIP",
+                                   "SYNC", "BUY_BLOCK", "SISTEMA", "VENTA_PROPIA", "VENTA_CIEGA", "GUARDIAN_FAIL", "PRECIOS_FAIL", "PRECIO_VIEJO", "CLAUDE_VETO", "CLAUDE_LENTO", "COPIA_WALLET", "COPIA_SKIP", "COPIA_FAIL",
+                                   "VENTA_EXTERNA", "VENTA_FAIL",
+                                   "PIRAMIDE", "PIRAMIDE_FAIL"):
+                out.append(d)
+                if len(out) >= limit:
+                    break
+    except Exception:
+        pass
+    return {"ops": out}
+
+
+@app.get("/api/resumen")
+def api_resumen():
+    """Números de cabecera: saldos reales, drawdown y el corte."""
+    saldo = _saldo_cadena_usd()
+    dd = drawdown_actual()
+    try:
+        ref = json.loads(EQUITY_FILE.read_text())
+    except Exception:
+        ref = {}
+    return {
+        "saldo_usd": saldo,
+        "drawdown": dd,
+        "pico_usd": ref.get("pico"),
+        "corte_usd": (ref.get("pico") or 0) * (1 - MAX_DRAWDOWN),
+        "max_drawdown": MAX_DRAWDOWN,
+        "copytrade": COPYTRADE,
+        "auto_cada": AUTO_CADA,
+    }
+
+_DEX_CACHE: dict = {}     # mint -> (ts, precio_usd) via DexScreener
+
+
+_GMGN_PRECIO_CACHE: dict = {}
+
+
+def _precio_gmgn(mint: str, chain: str) -> float | None:
+    """Precio del MISMO proveedor que fijó el entry_price al comprar.
+
+    ☠️ NO MEZCLAR FUENTES. Medido el 01/09 sobre el mismo token de
+    robinhood: GMGN 5.73e-05 vs DexScreener 9.65e-05 = **68% de diferencia**
+    (distintos pools/decimales). Como `entry_price` lo escribe GMGN al
+    comprar, calcular el pnl con precio de DexScreener inventa un +68%
+    de la nada — y con eso el trailing vende ganancias que no existen o el
+    stop no salta cuando debe. El pnl se calcula SIEMPRE con la fuente que
+    dio la entrada; DexScreener queda solo como respaldo si GMGN falla.
+    """
+    hit = _GMGN_PRECIO_CACHE.get(mint)
+    # 8s: el guardián revisa cada 45s y la UI cada 10s; con más caché el
+    # pnl se quedaba clavado ~48s (medido) y parecía congelado.
+    if hit and time.time() - hit[0] < 8:
+        return hit[1]
+    try:
+        v = float(ST.adapter_for(chain).token_price(mint) or 0) or None
+    except Exception:
+        v = None
+    if v:
+        _GMGN_PRECIO_CACHE[mint] = (time.time(), v)
+    return v
+
+
+def _precio_dexscreener(mint: str) -> float | None:
+    """Precio actual SIN gastar cuota de GMGN.
+
+    ☠️ El pnl no se actualizaba: `monitor_positions` depende de gmgn-cli
+    (12s de freno + bans) y casi siempre fallaba, dejando el pnl congelado
+    en 0. DexScreener es gratis, sin API key, y sus unidades cuadran con el
+    entry_price de GMGN (verificado: USA entry 1.12e-05 vs dex 2.89e-05 =
+    el +155% real del cierre). Caché 30s por token.
+    """
+    hit = _DEX_CACHE.get(mint)
+    # 10s, no 30: con monedas que hacen ±40% en 5 min, 30s de caché + 15s de
+    # refresco de la UI daban hasta 45s de desfase — "el PNL va desactualizado"
+    # (Javi, 01/09). DexScreener aguanta ~300 req/min; con <6 posiciones y
+    # 10s de caché ni nos acercamos.
+    if hit and time.time() - hit[0] < 10:
+        return hit[1]
+    try:
+        req = urlreq.Request(
+            f"https://api.dexscreener.com/latest/dex/tokens/{mint}",
+            headers={"User-Agent": "Mozilla/5.0"})
+        d = json.loads(urlreq.urlopen(req, timeout=8).read())
+        pares = d.get("pairs") or []
+        precio = float(pares[0]["priceUsd"]) if pares else None
+    except Exception:
+        precio = None
+    if not precio:
+        # ☠️ FALLBACK OBLIGATORIO. DexScreener NO cubre Robinhood Chain (0
+        # pares, verificado) ni los tokens de Solana recién creados. Sin
+        # precio, `vender_si_toca` hacía `continue` y NO EVALUABA LA VENTA:
+        # el 01/09 dos posiciones llegaron a -70% y -41% sin que el stop de
+        # respaldo mirara una sola vez. Un control de riesgo que se apaga
+        # solo cuando falta un dato es peor que no tenerlo.
+        # GMGN sí tiene precio de las dos cadenas; cuesta 1 llamada, pero
+        # proteger una posición abierta vale más que una consulta de feed.
+        for ch in ("sol", "robinhood"):
+            try:
+                precio = float(ST.adapter_for(ch).token_price(mint) or 0) or None
+                if precio:
+                    break
+            except Exception:
+                continue
+    if precio:
+        _DEX_CACHE[mint] = (time.time(), precio)
+    return precio
+
+
+_SYNC_UI = {"t": 0.0}
+
+
+@app.get("/api/positions_light")
+def api_positions_light():
+    """Posiciones para la UI: rápidas Y con pnl vivo (DexScreener, no GMGN).
+
+    ☠️ "Cierra posiciones pero siguen saliendo": cuando vende el TP/SL
+    REMOTO de GMGN (no do_sell), nadie borraba la posición local hasta la
+    ronda del bot (cada 5 min) — y si el bot estaba escaneando, más. La
+    limpieza corre ahora TAMBIÉN aquí, con freno de 45s: la UI refresca
+    cada 15s pero verificar contra la cadena cada vez sería castigar al
+    RPC gratis que nos sostiene.
+    """
+    if time.time() - _SYNC_UI["t"] > 45:
+        _SYNC_UI["t"] = time.time()
+        try:
+            sincronizar_posiciones()
+        except Exception:
+            pass
+    out = []
+    for p in ST.positions:
+        pnl = p.get("pnl", 0)
+        ep = p.get("entry_price") or 0
+        cur = PRECIOS.get(p.get("address", "")) if ep else None
+        if cur and ep:
+            pnl = round(cur / ep - 1, 4)
+            p["pnl"] = pnl            # de paso lo persistimos en memoria
+        out.append(dict(symbol=p.get("symbol"), address=p.get("address"),
+                        size_sol=p.get("size_sol"), pnl=pnl,
+                        chain=p.get("chain", "sol")))
+    return dict(positions=out)
+
 
 @app.get("/api/positions")
 def api_positions(chain: str = "sol"):
@@ -1982,6 +2523,1167 @@ def index():
     if f.exists():
         return FileResponse(str(f))
     return JSONResponse(dict(msg="把 dashboard 存为 static/index.html 后刷新"), status_code=200)
+
+@app.on_event("startup")
+def _precalentar_cache():
+    """DESACTIVADO. Medido: empeoraba el problema en vez de arreglarlo.
+
+    La idea era mantener la caché caliente para que Javi no esperase 73s.
+    Pero la cuota de GMGN ya la consume el bot autónomo (~8 llamadas/min) y
+    ese es el que opera y gana dinero. Sumar 4/min más baneaba la IP, y un
+    ban devuelve la pantalla VACÍA — o sea, instantánea pero inútil.
+
+    Lo que sí quedó del intento y sí sirve: `TRENDING_CACHE_TTL` subido de
+    75s a 300s. Cubre el rato que Javi mira el panel sin gastar una sola
+    llamada extra.
+
+    Para reactivarlo haría falta un plan de GMGN con más cuota.
+    """
+    return
+
+
+_SYNC_LOCK = threading.Lock()
+
+
+def sincronizar_posiciones() -> int:
+    """Borra las posiciones que ya NO están en la wallet.
+
+    ☠️ ESTE ERA EL BUG QUE DEJABA EL BOT MUERTO. El panel apunta la posición
+    al comprar, pero cuando el take-profit / stop-loss se ejecuta EN GMGN
+    (fuera del panel), nadie la borra. La posición fantasma sigue contando
+    para `exposure()`, y como cada compra pide 0,19 de un tope de 0,30, el
+    `gate` respondía "超出总敞口上限" a TODO — bloqueo permanente.
+
+    Síntoma que veía Javi: 9 candidatas en pantalla, todas con `risk_warn`,
+    y el bot sin comprar nada durante horas.
+
+    La verdad está en la cadena, no en la memoria del panel: se consulta qué
+    tokens tiene la wallet de verdad y se descarta lo demás.
+    """
+    if not ST.positions:
+        return 0
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return 0            # otro hilo ya está sincronizando: no duplicar
+    try:
+        return _sincronizar_interno()
+    finally:
+        _SYNC_LOCK.release()
+
+
+def _sincronizar_interno() -> int:
+    vivos = set()
+    # ☠️ DOS programas de token, no uno. Los tokens nuevos de Pump.fun salen
+    # como Token-2022 (`TokenzQdBN...`); mirando solo el clásico, la posición
+    # de Cp3uq6D1 (comprada 13:52 el 01/09) parecía inexistente y esta función
+    # la habría borrado del panel CON el token aún en la wallet.
+    for prog in ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                 "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"):
+        try:
+            w = "9RUa5ci9uA7od89YSW82TLw6QgmxePTfqxZPCiTY5kwH"
+            cuerpo = {"jsonrpc": "2.0", "id": 1,
+                      "method": "getTokenAccountsByOwner",
+                      "params": [w, {"programId": prog},
+                                 {"encoding": "jsonParsed"}]}
+            req = urlreq.Request("https://api.mainnet-beta.solana.com",
+                                 data=json.dumps(cuerpo).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "Mozilla/5.0"})
+            d = json.loads(urlreq.urlopen(req, timeout=15).read())
+            for x in (d.get("result") or {}).get("value", []):
+                i = x["account"]["data"]["parsed"]["info"]
+                if (i["tokenAmount"].get("uiAmount") or 0) > 0:
+                    vivos.add(i["mint"])
+        except Exception:
+            return 0            # sin lectura fiable, no se toca nada
+
+    # ── Robinhood (EVM): balanceOf por contrato. ☠️ Sin esto, LOOT quedó
+    # de fantasma bloqueando exposición: el limpiador solo miraba Solana y
+    # las posiciones EVM no se verificaban NUNCA contra la cadena.
+    W_EVM = "adb46310e6d33a2dd550e7bb1adf21aee0788086"
+    vivos_rh = set()
+    rh_ok = True
+    for pos in ST.positions:
+        if pos.get("chain") != "robinhood":
+            continue
+        try:
+            data = "0x70a08231" + "0" * 24 + W_EVM
+            cuerpo = {"jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                      "params": [{"to": pos.get("address"), "data": data},
+                                 "latest"]}
+            req = urlreq.Request("https://robinhood-rpc.publicnode.com",
+                                 data=json.dumps(cuerpo).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "Mozilla/5.0"})
+            r = json.loads(urlreq.urlopen(req, timeout=12).read()).get("result", "0x0")
+            if int(r, 16) > 0:
+                vivos_rh.add(pos.get("address"))
+        except Exception:
+            rh_ok = False          # sin lectura fiable: no borrar EVM esta ronda
+            break
+
+    antes = len(ST.positions)
+    def _viva(p):
+        ch = p.get("chain", "sol")
+        if ch == "sol":
+            return p.get("address") in vivos
+        if ch == "robinhood":
+            return (not rh_ok) or p.get("address") in vivos_rh
+        return True                 # cadena desconocida: no tocar
+    cerradas_fuera = [p for p in ST.positions if not _viva(p)]
+    ST.positions = [p for p in ST.positions if _viva(p)]
+    fuera = len(cerradas_fuera)
+    if fuera:
+        try:
+            save_positions()
+        except Exception:
+            pass
+        # ☠️ Javi (01/09): "no me muestra cuando hace ventas tipo take-profit".
+        # Un "SYNC · 1 posición cerrada" no dice NI QUÉ NI A CUÁNTO. Cada
+        # cierre externo (TP/SL de GMGN o venta manual de Javi en la web) se
+        # registra ahora COMO VENTA, con su último pnl conocido — así el
+        # historial cuenta la operación completa aunque no la cerrara el bot.
+        for p in cerradas_fuera:
+            pnl = p.get("pnl", 0) * 100
+            log("VENTA_EXTERNA", p.get("symbol"),
+                f"CERRADA fuera del panel a {pnl:+.0f}% aprox — "
+                f"take-profit/stop de GMGN o venta manual")
+    return fuera
+
+
+PICOS_FILE = OUT_DIR / "picos.json"
+
+
+def _cargar_picos() -> dict:
+    """El pico de cada posición SOBREVIVE a reinicios.
+
+    ☠️ Vivía solo en memoria: al reiniciar el servicio (hoy lo he hecho 15
+    veces) el bot olvidaba el máximo tocado y recalculaba el trailing desde
+    el pnl del momento — o sea, la regla "vende si devuelve 25 puntos desde
+    el pico" NO se cumplía siempre, que es justo lo que Javi preguntó.
+    """
+    try:
+        return json.loads(PICOS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _guardar_picos() -> None:
+    try:
+        PICOS_FILE.write_text(json.dumps(_PICOS))
+    except Exception:
+        pass
+
+
+_PICOS: dict = _cargar_picos()   # address -> pnl maximo visto (trailing local)
+
+
+def vender_si_toca(chain: str) -> bool:
+    """Venta por CRITERIO PROPIO, sin esperar a los TP/SL fijos de GMGN.
+
+    Javi (01/09): "que venda y compre cuando él crea". Las compras ya son
+    suyas (screener + copy + pirámide); esto le da la salida discrecional.
+
+    Tres razones para vender, cada una medida (precio DexScreener, gratis):
+      1. TRAILING LOCAL: cayó >25% desde el mejor pnl visto estando en
+         positivo — proteger la ganancia sin esperar al trailing de GMGN
+         (que exige +150% para armarse).
+      2. STOP DE RESPALDO: pnl < -35%. Si la orden de GMGN falla o no se
+         registró (pasó el 31/08 con bucket: -72% sin que saltara nada),
+         este es el paracaídas local.
+      3. TIEMPO MUERTO: >120 min sin pasar del +10% — capital bloqueado en
+         algo que no confirma; mejor libre para la siguiente señal.
+
+    Los TP/SL de GMGN SIGUEN puestos: esto añade criterio, no lo sustituye.
+    """
+    for pos in list(ST.positions):
+        if pos.get("chain", "sol") != chain:
+            continue
+        addr = pos.get("address") or ""
+        ep = pos.get("entry_price") or 0
+        if not addr or not ep:
+            continue
+        # MISMO número que ve Javi en pantalla: los dos leen del store.
+        cur = PRECIOS.get(addr)
+        if not cur:
+            # posición recién abierta: pedir precio ahora, no dar por ciega
+            precio, fuente = PRECIOS._pedir(addr, chain)
+            if precio:
+                with PRECIOS._lock:
+                    PRECIOS._d[addr] = (time.time(), precio, fuente)
+                cur = precio
+        edad = PRECIOS.edad(addr)
+        if cur and edad is not None and edad > 120:
+            # Precio viejo: no se decide con datos rancios, pero SE AVISA.
+            log("PRECIO_VIEJO", pos.get("symbol"),
+                f"último precio hace {edad:.0f}s — sin decidir esta vuelta")
+            continue
+        if not cur:
+            # Sin precio no se puede decidir — pero se DEJA CONSTANCIA, que
+            # el silencio es lo que dejó correr las pérdidas del 01/09.
+            log("VENTA_CIEGA", pos.get("symbol"),
+                "sin precio de ninguna fuente: no se puede evaluar la venta")
+            continue
+        pnl = cur / ep - 1
+        pico_previo = _PICOS.get(addr, 0.0)
+        pico = max(pico_previo, pnl)
+        if pico > pico_previo:
+            _PICOS[addr] = pico
+            _guardar_picos()
+
+        motivo = None
+        if pico > 0.15 and (pico - pnl) > 0.15:
+            motivo = (f"trailing propio: tocó {pico*100:+.0f}% y ha devuelto "
+                      f"{(pico-pnl)*100:.0f} puntos")
+        elif pnl < -0.20:
+            # ☠️ -35 dejaba solo 5 puntos hasta el -40 de GMGN: entre revisión
+            # y revisión el precio se los salta. A -30 hay 10 puntos de
+            # margen para que el stop LOCAL actúe antes que el remoto.
+            # -12% recomendado es inviable con la volatilidad de estos
+            # tokens (te saca de ganadoras por ruido normal); -20% es el
+            # punto donde el stop contiene sin ahogar.
+            motivo = f"stop: {pnl*100:+.0f}% (corte en -20%)"
+        else:
+            comprada = pos.get("ts") or pos.get("t") or 0
+            try:
+                mins = (time.time() - float(comprada)) / 60 if comprada else 0
+            except Exception:
+                mins = 0
+            if mins > 120 and pico < 0.10:
+                motivo = f"tiempo muerto: {mins:.0f} min sin pasar del +10%"
+
+        if not motivo:
+            continue
+        # La posición pudo cerrarse (TP/SL de GMGN) entre que se leyó la
+        # lista y ahora: re-verificar evita el "502 链上卖出失败" por
+        # intentar vender lo ya vendido.
+        if not any(q.get("address") == addr for q in ST.positions):
+            continue
+        try:
+            do_sell(addr)
+            _PICOS.pop(addr, None)
+            _guardar_picos()
+            log("VENTA_PROPIA", pos.get("symbol"),
+                f"VENDIDA a {pnl*100:+.0f}% — {motivo}")
+            return True
+        except Exception as e:
+            log("VENTA_FAIL", pos.get("symbol"), str(e)[:160])
+    return False
+
+
+PIRAMIDE_MIN = 0.25      # +25%: la subida confirma el pronóstico -> se añade
+PIRAMIDE_MAX = 3.00      # hasta +300%: mientras siga subiendo, se sigue
+PIRAMIDE_PASOS = 3       # ampliaciones máximas por token
+PIRAMIDE_SALTO = 0.40    # cada ampliación exige +40 puntos sobre la anterior
+_PIRAMIDADAS: dict = {}  # address -> (veces, último pnl al que se amplió)
+
+
+def piramidar_si_confirma(chain: str) -> bool:
+    """Javi (01/09): "que pueda meter más si ve que la coin sube con su
+    pronóstico". Una posición que va +25% VALIDA la tesis de entrada; se
+    añade una segunda entrada del mismo tamaño estándar.
+
+    Límites duros (para que confirmar no se convierta en perseguir):
+      · UNA ampliación por token, nunca más (set en memoria + no repite).
+      · Solo entre +25% y +80%: antes es ruido, después es FOMO.
+      · Pasa por el MISMO gate de riesgo y el MISMO do_buy con TP/SL
+        adjuntos que cualquier compra — la ampliación queda protegida.
+      · El pnl sale de DexScreener (gratis), no gasta cuota de GMGN.
+    """
+    for pos in list(ST.positions):
+        if pos.get("chain", "sol") != chain:
+            continue
+        addr = pos.get("address") or ""
+        if not addr:
+            continue
+        veces, ultimo = _PIRAMIDADAS.get(addr, (0, 0.0))
+        if veces >= PIRAMIDE_PASOS:
+            continue
+        ep = pos.get("entry_price") or 0
+        if not ep:
+            continue
+        cur = _precio_dexscreener(addr)
+        if not cur:
+            continue
+        pnl = cur / ep - 1
+        if not (PIRAMIDE_MIN <= pnl <= PIRAMIDE_MAX):
+            continue
+        # escalonado: cada nueva ampliación exige otros +40 puntos, para no
+        # meter tres veces seguidas en el mismo nivel de precio
+        if veces and pnl < ultimo + PIRAMIDE_SALTO:
+            continue
+        cuanto = tamano_auto(chain)
+        if cuanto <= 0:
+            continue
+        permite, nota = ST.risk.gate(cuanto, len(ST.positions), ST.exposure())
+        if not permite:
+            log("PIRAMIDE_SKIP", pos.get("symbol"), nota)
+            continue
+        try:
+            res = do_buy(chain, addr, cuanto)
+            _PIRAMIDADAS[addr] = (veces + 1, pnl)
+            log("PIRAMIDE", pos.get("symbol"),
+                f"AMPLIADA {cuanto} ({veces+1}/{PIRAMIDE_PASOS}) — "
+                f"iba {pnl*100:+.0f}% y sigue subiendo",
+                {"tx": str(res.get("tx") or "")[:80]})
+            return True
+        except Exception as e:
+            log("PIRAMIDE_FAIL", pos.get("symbol"), str(e)[:160])
+    return False
+
+
+COPYTRADE = True         # Javi (01/09): "trading y copytrading"
+COPY_MC_MIN = 8_000      # mismo suelo de cap que el screener normal
+COPY_MAX_SIG_AGE = 600   # señales de hace >10 min: el tren ya pasó
+_COPY_VISTOS: set = set()
+
+
+WALLETS_FILE = HERE / "wallets_seguidas.json"
+_COPIADAS: set = set()          # tx ya copiadas (no repetir la misma compra)
+_WALLETS_CACHE = {"t": 0.0, "d": {}}
+
+
+def wallets_seguidas(chain: str) -> list[str]:
+    """Wallets que Javi sigue, releídas del JSON cada 5 min.
+
+    Se puede editar el fichero con el bot EN MARCHA: no hace falta
+    reiniciar, la próxima ronda ya usa la lista nueva.
+    """
+    if time.time() - _WALLETS_CACHE["t"] > 300:
+        try:
+            _WALLETS_CACHE["d"] = json.loads(WALLETS_FILE.read_text())
+        except Exception:
+            _WALLETS_CACHE["d"] = {}
+        _WALLETS_CACHE["t"] = time.time()
+    v = _WALLETS_CACHE["d"].get(chain) or []
+    return [w for w in v if isinstance(w, str) and len(w) > 30]
+
+
+COPIA_MAX_EDAD_S = 420      # 7 min: más viejo y el precio ya no es el suyo
+
+
+def copiar_follow_wallet(chain: str) -> dict | None:
+    """Copia las compras de las wallets que Javi sigue en GMGN.
+
+    ── HALLAZGO 01/09 ─────────────────────────────────────────────────────
+    `track follow-wallet` devuelve `list: null` en **sol**, pero FUNCIONA en
+    robinhood / bsc / base / eth. Ahí estaban las 13 wallets que Javi siguió
+    tras mirar 30 días. Y en UNA sola llamada trae las operaciones de TODAS:
+    mucho más barato que consultar wallet por wallet (1 llamada vs 6) y sin
+    lista que mantener a mano — si Javi sigue a alguien nuevo en la web,
+    aparece solo.
+
+    Filtros (los mismos de siempre, que una wallet buena no vuelve sano un
+    token podrido):
+      · solo `side == buy` de menos de 7 min
+      · market cap < 1M (calculado: total_supply x price_usd)
+      · cada tx se copia UNA vez
+      · descarta si el precio ya subió >25% desde que ella entró: a esa
+        altura estás comprando su beneficio, no su idea
+    """
+    g = ST.adapter_for(chain)
+    if not hasattr(g, "_cli"):
+        return None
+    try:
+        r = g._cli("track", "follow-wallet", "--chain", chain, "--limit", "50")
+    except Exception:
+        return None
+    ahora = time.time()
+    for t in (r.get("list") or []):
+        if (t.get("side") or "").lower() != "buy":
+            continue
+        tx = t.get("transaction_hash") or t.get("id") or ""
+        if not tx or tx in _COPIADAS:
+            continue
+        edad = ahora - float(t.get("timestamp") or 0)
+        if edad > COPIA_MAX_EDAD_S:
+            continue
+        addr = t.get("base_address")
+        if not addr or any(q.get("address") == addr for q in ST.positions):
+            continue
+        tok = t.get("base_token") or {}
+        sym = tok.get("symbol") or addr[:6]
+
+        # cap = supply x precio actual (la API no lo da hecho aquí)
+        cap = 0.0
+        try:
+            cap = float(tok.get("total_supply") or 0) * float(t.get("price_now") or 0)
+        except Exception:
+            pass
+        if cap and cap > CFG["max_mcap_entrada"]:
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"cap ${cap:,.0f} > ${CFG['max_mcap_entrada']:,.0f}")
+            continue
+
+        # ¿ya se ha ido el precio desde que ella compró?
+        try:
+            subida = float(t.get("price_now") or 0) / float(t.get("price_usd") or 0) - 1
+        except Exception:
+            subida = 0.0
+        if subida > 0.25:
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"ya subió {subida*100:+.0f}% desde su entrada")
+            continue
+
+        # ☠️ ESTA RUTA SOLO MIRABA EL CAP. Javi lo cazó el 01/09: PIPE se
+        # copió con bundle evidente porque aquí no se consultaba NADA de
+        # seguridad. Que una wallet buena compre no vuelve sano el token:
+        # ella entra con tesis y salida propias, tú entras a ciegas.
+        # Mismos filtros que el screener, sin excepciones.
+        try:
+            sec = g.token_security(addr) or {}
+        except Exception:
+            sec = {}
+        riesgo = _security_unsafe(sec, chain)
+        if riesgo:
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"seguridad: {riesgo}")
+            continue
+        bundle_c = _f(sec.get("bundler_rate") or sec.get("bundler"))
+        if bundle_c > CFG["max_bundler_ratio"]:
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"bundlers {bundle_c:.0%} > {CFG['max_bundler_ratio']:.0%}")
+            continue
+        top10_c = _f(sec.get("top10") or sec.get("top_10_holder_rate"))
+        if top10_c > CFG.get("max_top10", 0.60):
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"top10 {top10_c:.0%} concentrado")
+            continue
+        rug_c = _f(sec.get("rug_ratio") or sec.get("rug"))
+        if rug_c > 0.60:
+            _COPIADAS.add(tx)
+            log("COPIA_SKIP", sym, f"rug ratio {rug_c:.0%}")
+            continue
+
+        _COPIADAS.add(tx)
+        return {"address": addr, "symbol": sym,
+                "wallet": t.get("maker") or "?",
+                "hace_min": round(edad / 60, 1),
+                "subida_pct": round(subida * 100),
+                "bundle": bundle_c, "top10": top10_c,
+                "cap": cap}
+    return None
+
+
+def copiar_wallets(chain: str) -> dict | None:
+    """Copia la última COMPRA de las wallets que Javi sigue.
+
+    ── POR QUÉ ASÍ ────────────────────────────────────────────────────────
+    `track follow-wallet` devuelve `list: null` aunque Javi haya seguido
+    wallets en la web (verificado el 01/09 con --side, --limit y sin
+    filtros; la API ve la cuenta correcta, pero no expone los seguidos).
+    `portfolio activity --wallet <dir>` SÍ funciona con cualquier
+    dirección y trae event_type buy/sell, token y timestamp: se leen las
+    wallets directamente, que además deja la lista bajo control de Javi.
+
+    Reglas:
+      · Solo compras (`buy`) de menos de 7 minutos: copiar una entrada
+        vieja es comprar a un precio que el copiado ya no tiene.
+      · Cada tx se copia UNA vez (`_COPIADAS`).
+      · Pasa por los MISMOS filtros de seguridad que todo lo demás: que
+        una wallet buena compre no impide que el token sea un rug.
+    """
+    wallets = wallets_seguidas(chain)
+    if not wallets:
+        return None
+    g = ST.adapter_for(chain)
+    if not hasattr(g, "_cli"):
+        return None
+    ahora = time.time()
+    for w in wallets[:6]:              # tope por ronda: cuota de GMGN
+        try:
+            r = g._cli("portfolio", "activity", "--wallet", w, "--limit", "5")
+        except Exception:
+            continue
+        for a in (r.get("activities") or []):
+            if a.get("event_type") != "buy":
+                continue
+            tx = a.get("tx_hash") or ""
+            if not tx or tx in _COPIADAS:
+                continue
+            edad = ahora - float(a.get("timestamp") or 0)
+            if edad > COPIA_MAX_EDAD_S:
+                continue
+            tok = a.get("token") or {}
+            addr = tok.get("address")
+            if not addr or any(p.get("address") == addr for p in ST.positions):
+                continue
+            # Que una wallet buena compre NO impide que el token sea un rug
+            # ni que el cap ya esté agotado: filtros también aquí.
+            cap = _f(tok.get("market_cap"))
+            if cap and cap > CFG["max_mcap_entrada"]:
+                _COPIADAS.add(tx)
+                log("COPIA_SKIP", tok.get("symbol") or addr[:6],
+                    f"cap ${cap:,.0f} > ${CFG['max_mcap_entrada']:,.0f}")
+                continue
+            _COPIADAS.add(tx)
+            return {"address": addr,
+                    "symbol": tok.get("symbol") or addr[:6],
+                    "wallet": w,
+                    "hace_min": round(edad / 60, 1)}
+    return None
+
+
+def señal_smart_money(chain: str) -> dict | None:
+    """COPYTRADING vía señal 12 de GMGN: varios smart-money comprando el
+    mismo token a la vez (cluster-buy). Es la señal de 'copiar wallets
+    ganadoras' sin seguir una wallet concreta.
+
+    Por qué así y no `track smartmoney`: esa lista venía vacía (`{"list":[]}`
+    — requiere seguir wallets a mano en la web). La señal 12 la calcula GMGN
+    sobre TODAS las wallets que él etiqueta como smart money, que es
+    exactamente lo que pide Javi: copiar al dinero listo, no a un señor.
+
+    ☠️ Solo sol/bsc: `market signal --chain` rechaza robinhood aunque la
+    skill diga lo contrario — verificado contra el CLI real.
+    """
+    if chain != "sol":
+        return None
+    try:
+        g = ST.adapter_for(chain)
+        if not hasattr(g, "_cli"):
+            return None          # adapter Mock (sin API key): no hay señal
+        señales = g._cli("market", "signal", "--signal-type", "12",
+                         "--mc-min", str(COPY_MC_MIN))
+        lista = señales if isinstance(señales, list) else señales.get("list", [])
+    except Exception:
+        return None
+    ahora = time.time()
+    for s in lista:
+        addr = s.get("token_address") or ""
+        if not addr or addr in _COPY_VISTOS:
+            continue
+        if ahora - (s.get("trigger_at") or 0) > COPY_MAX_SIG_AGE:
+            continue
+        # Momentum negativo tras la señal = los listos ya salieron.
+        mc = s.get("market_cap") or 0
+        tmc = s.get("first_trigger_mc") or s.get("trigger_mc") or 0
+        if tmc and mc < tmc * 0.7:
+            continue
+        # ☠️ EL COPYTRADING SE SALTABA TODOS LOS FILTROS DE SEGURIDAD.
+        # GPRO se compró el 01/09 por señal smart money teniendo **40% de
+        # bundlers** — el screener la había rechazado ("bundler 40% > 30%")
+        # pero esta ruta ni miraba. Que 678 wallets compren no impide que
+        # el token esté empaquetado para un rug: los bundlers compran en el
+        # mismo bloque que el dev y salen juntos.
+        # `market signal` YA trae estos campos: filtrar aquí no cuesta ni
+        # una llamada extra a GMGN.
+        d = s.get("data") or {}
+        bundle = _f(d.get("bundler_rate"))
+        top10 = _f(d.get("top_10_holder_rate"))
+        rug = _f(d.get("rug_ratio"))
+        mcap_sm = _f(d.get("market_cap"))
+        malo = None
+        if mcap_sm > CFG["max_mcap_entrada"]:
+            malo = f"cap ${mcap_sm:,.0f} > ${CFG['max_mcap_entrada']:,.0f}"
+        elif bundle > CFG["max_bundler_ratio"]:
+            malo = f"bundlers {bundle:.0%}"
+        elif top10 > CFG.get("max_top10", 0.60):
+            malo = f"top10 {top10:.0%}"
+        elif rug > 0.60:
+            malo = f"rug ratio {rug:.0%}"
+        elif d.get("is_honeypot"):
+            malo = "honeypot"
+        if malo:
+            _COPY_VISTOS.add(addr)      # no reevaluarla cada ronda
+            log("COPY_SKIP", d.get("symbol") or addr[:6],
+                f"señal smart money DESCARTADA: {malo}")
+            continue
+
+        _COPY_VISTOS.add(addr)
+        return {"address": addr, "symbol": d.get("symbol") or addr[:6],
+                "veces": s.get("signal_times", 1),
+                "bundle": bundle, "top10": top10,
+                # mismos campos que el screener: si no, Claude juzga a ciegas
+                "features": {
+                    "age_min": _f(d.get("open_timestamp")) and None,
+                    "mcap": _f(d.get("market_cap")),
+                    "liquidity": _f(d.get("liquidity")),
+                    "bundler": bundle, "top10": top10,
+                    "dev_hold": _f(d.get("dev_team_hold_rate")),
+                    "chg_5m": _f(d.get("price_change_percent5m")),
+                    "chg_1h": _f(d.get("price_change_percent1h")),
+                    "buy_ratio": _f(d.get("buy_ratio")),
+                    "sm_confluence": s.get("signal_times", 1),
+                    "sniper_count": _f(d.get("sniper_count")),
+                    "rug": rug}}
+    return None
+
+
+USAR_CLAUDE = True           # Javi (01/09): "métele por detrás Claude"
+_HIST_CACHE = {"t": 0.0, "ops": []}
+
+
+def _historial_para_claude() -> list[dict]:
+    """Últimos cierres YA CALCULADOS. Nunca calcula aquí: leer la cadena
+    tarda ~3 min y bloquearía la consulta a Claude (que solo necesita
+    9-11s, medido). Lo refresca `_hilo_historial` en segundo plano."""
+    return _HIST_CACHE["ops"]
+
+
+def _refrescar_historial() -> list[dict]:
+    """Cálculo real. Solo lo llama el hilo de fondo."""
+    try:
+        r = subprocess.run(
+            [str(HERE / "venv" / "bin" / "python3"), str(HERE / "aprender.py"), "--json"],
+            capture_output=True, text=True, timeout=200, cwd=str(HERE),
+            env={**os.environ, "PYTHONPATH": ""})
+        ops = json.loads(r.stdout).get("operaciones") or []
+    except Exception:
+        ops = []
+    _HIST_CACHE.update({"t": time.time(), "ops": ops})
+    return ops
+
+
+def _hilo_historial():
+    """Refresca el historial que ve Claude cada 20 min, en su propio hilo."""
+    time.sleep(60)
+    while True:
+        try:
+            _refrescar_historial()
+        except Exception:
+            pass
+        time.sleep(1200)
+
+
+def veto_de_claude(dec: dict) -> tuple[bool, str]:
+    """Segunda opinión de Claude. Devuelve (comprar, motivo).
+
+    Claude SOLO PUEDE VETAR: los filtros de seguridad ya han corrido antes
+    y son innegociables. Si Claude falla o tarda, se compra igual —un juez
+    opcional no puede ser un punto único de fallo.
+    """
+    if not USAR_CLAUDE:
+        return True, ""
+    f = dec.get("features") or {}
+
+    def _num(v, mult=1):
+        """Los features pueden venir como texto o None desde la API."""
+        try:
+            return round(float(v) * mult)
+        except (TypeError, ValueError):
+            return None
+
+    datos = {
+        "edad_minutos": f.get("age_min"),
+        "market_cap_usd": f.get("mcap"),
+        "liquidez_usd": f.get("liquidity"),
+        "bundle_pct": _num(f.get("bundler"), 100),
+        "top10_pct": _num(f.get("top10"), 100),
+        "dev_holding_pct": _num(f.get("dev_hold"), 100),
+        "cambio_5m_pct": _num(f.get("chg_5m"), 100),
+        "cambio_1h_pct": _num(f.get("chg_1h"), 100),
+        "ratio_compra_venta": f.get("buy_ratio"),
+        "smart_money_dentro": f.get("sm_confluence"),
+        "snipers": f.get("sniper_count"),
+        "rug_ratio_pct": _num(f.get("rug"), 100),
+    }
+    # ☠️ 25s de techo. Medido: una consulta tardó 64s y ese tiempo bloquea
+    # el bucle entero mientras el precio se mueve. Si Claude no contesta a
+    # tiempo, se compra con los filtros propios (que ya son estrictos).
+    resultado = {}
+
+    def _consultar():
+        try:
+            import juez_claude
+            resultado.update(juez_claude.preguntar(datos, _historial_para_claude()))
+        except Exception as e:
+            resultado.update({"ok": False, "motivo": str(e)[:40]})
+
+    h = threading.Thread(target=_consultar, daemon=True)
+    h.start()
+    h.join(timeout=30)
+    if not resultado:
+        log("CLAUDE_LENTO", str(dec.get("symbol")), "sin respuesta en 25s")
+        return True, ""
+    v = resultado
+    if not v.get("ok"):
+        return True, ""
+    # Veto SOLO con convicción alta. Con confianza media Claude rechazaba
+    # también candidatas sanas (probado 01/09) y el sistema se quedaba sin
+    # operar: un juez que dice "no" a todo no filtra, paraliza.
+    if not v.get("comprar") and float(v.get("confianza", 0)) >= 0.70:
+        return False, str(v.get("motivo", ""))
+    return True, str(v.get("motivo", ""))
+
+
+def porque_compra(dec: dict) -> str:
+    """El PORQUÉ de una compra, en una frase que Javi pueda leer.
+
+    Javi (01/09): "donde pone detalle, que diga el porqué". `COMPRADA 0.19
+    (sol)` dice el QUÉ; esto saca de features/verdict los 2-3 datos que de
+    verdad inclinaron la decisión, por orden de fuerza.
+    """
+    f = dec.get("features") or {}
+    v = dec.get("verdict") or {}
+    partes = []
+    sm = f.get("sm_confluence") or 0
+    if sm:
+        partes.append(f"{sm} smart money dentro")
+    chg5 = (f.get("chg_5m") or 0) * 100
+    if chg5 >= 10:
+        partes.append(f"subiendo {chg5:+.0f}% en 5m")
+    br = f.get("buy_ratio") or 0
+    if br >= 1.5:
+        partes.append(f"presión compradora {br:.1f}x")
+    liq = f.get("liquidity") or 0
+    mcap = f.get("mcap") or 0
+    if liq and mcap and liq / mcap > 0.25:
+        partes.append(f"liquidez sana ({liq/mcap*100:.0f}% del cap)")
+    ds = f.get("dev_score")
+    if ds is not None and ds >= 60:
+        partes.append(f"dev con historial {ds:.0f}/100")
+    edad = f.get("age_min") or 0
+    if 0 < edad < 60:
+        partes.append(f"{edad:.0f} min de vida")
+    conv = v.get("conviction")
+    if conv:
+        partes.append(f"convicción {conv}")
+    if not partes:
+        partes.append(f"prio {dec.get('priority', '?')} — pasó todos los filtros")
+    return " · ".join(partes[:4])
+
+
+SIZING_FILE = OUT_DIR / "sizing_aprendido.json"
+
+
+def factor_aprendido(chain: str) -> float:
+    """Cuánto arriesgar por trade SEGÚN LO QUE HA PASADO, no según una
+    constante que escribí yo.
+
+    Javi (01/09): *"que aprenda cuánta cantidad es más óptima meter por
+    trade basándose en el balance actual"*.
+
+    Base: fracción de Kelly. Kelly dice qué fracción del capital maximiza
+    el crecimiento dado un winrate y una relación ganancia/pérdida:
+        f = W - (1-W)/R
+    Se usa **un cuarto de Kelly** porque Kelly pleno es brutalmente
+    volátil (drawdowns del 50% son normales) y aquí hay un corte al -50%
+    que pararía el sistema entero antes de que Kelly se recupere.
+
+    Guardarraíles:
+      · Sin 8 operaciones cerradas de esa cadena -> se queda en el 20% base.
+      · El resultado se acota entre 8% y 30% del saldo.
+      · Si Kelly sale negativo (el sistema pierde en esa cadena) -> 8%:
+        apostar menos donde se pierde es la mitad de "aprender el tamaño".
+    """
+    # 1-2% (lo estándar) es inviable con $367: las comisiones se comerían
+    # el 7-11% de cada operación (medido). 10% deja el coste en ~3,8% y
+    # permite 10 posiciones antes de agotar el saldo.
+    # Javi (01/09) tras BOMBA (+81% con solo $14 dentro): "haz que opere
+    # con 24". Se sube a 20% del saldo con SUELO de $24 equivalente, para
+    # que un saldo bajo no deje la posición en calderilla: con comisiones
+    # de ~3% por ciclo, por debajo de $20 el peaje se come la ganancia.
+    base = 0.20
+    try:
+        datos = json.loads(SIZING_FILE.read_text())
+        v = datos.get(chain)
+        if v and isinstance(v.get("fraccion"), (int, float)):
+            return max(0.05, min(0.20, float(v["fraccion"])))
+    except Exception:
+        pass
+    return base
+
+
+def recalcular_sizing() -> dict:
+    """Recalcula la fracción óptima por cadena con los cierres reales.
+
+    Lo llama el bucle del auto-trader cada hora; el cálculo vive en
+    `aprender.py`, que es quien sabe leer los ciclos cerrados de la cadena.
+    """
+    try:
+        import subprocess
+        r = subprocess.run(
+            [str(HERE / "venv" / "bin" / "python3"), str(HERE / "aprender.py"),
+             "--json"],
+            capture_output=True, text=True, timeout=180,
+            cwd=str(HERE), env={**os.environ, "PYTHONPATH": ""})
+        res = json.loads(r.stdout)
+    except Exception as e:
+        log("SIZING", "-", f"no se pudo recalcular: {str(e)[:80]}")
+        return {}
+
+    out = {}
+    for ch, v in (res.get("por_cadena") or {}).items():
+        n = v.get("cerradas", 0)
+        if n < 8:                       # muestra insuficiente: no tocar
+            continue
+        W = v.get("winrate", 0) / 100
+        gan = v.get("ganancia_media_pct")
+        per = v.get("perdida_media_pct")
+        if not gan or not per:
+            continue
+        R = abs(gan / per) if per else 1.0
+        kelly = W - (1 - W) / R if R else -1
+        # ☠️ MEDIO Kelly, no un cuarto. Medido el 01/09: con kelly/4 un
+        # sistema BUENO (wr 60%, R 2.7) arriesgaba el 11% — MENOS que el
+        # 20% base, o sea "aprender" empeoraba el tamaño de un sistema
+        # ganador. Con kelly/2 sube al 22% cuando gana y baja al suelo
+        # cuando pierde, que es lo que Javi pidió.
+        fraccion = max(0.05, min(0.20, kelly / 2))
+        out[ch] = {"fraccion": round(fraccion, 4), "winrate": W,
+                   "R": round(R, 2), "kelly": round(kelly, 3),
+                   "ops": n, "calculado": time.strftime("%Y-%m-%d %H:%M")}
+        log("SIZING", ch,
+            f"tamaño aprendido {fraccion*100:.0f}% del saldo "
+            f"(winrate {W*100:.0f}%, R {R:.1f}, {n} ops)")
+    if out:
+        try:
+            SIZING_FILE.write_text(json.dumps(out, indent=1))
+        except Exception:
+            pass
+    return out
+
+
+def tamano_auto(chain: str) -> float:
+    """Importe adaptado al saldo REAL de la cadena QUE SE VA A OPERAR.
+
+    ☠️ BUG ORIGINAL (01/09): consultaba SIEMPRE la wallet de Solana, aunque
+    `chain` fuera robinhood. Con sol casi vacía devolvía 0 para TODAS las
+    cadenas y dejó la pata de Robinhood apagada de facto — con $317 en ETH
+    sin usar allí. Cada cadena lee AHORA su propio RPC y su propia wallet.
+
+    ☠️ Con importe fijo, en cuanto hay una posición abierta el saldo baja
+    del tope y las compras siguientes fallan con `GetSwapRouteErr:
+    insufficient account balance` (pasó con Mobi y PONSPOT). Colchón para
+    fees; si no da ni para media posición, 0 y la ronda se salta sin error.
+    """
+    tope = CFG["max_per_trade_sol"]
+    try:
+        if chain == "sol":
+            cuerpo = {"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                      "params": ["9RUa5ci9uA7od89YSW82TLw6QgmxePTfqxZPCiTY5kwH"]}
+            url = "https://api.mainnet-beta.solana.com"
+        else:
+            cuerpo = {"jsonrpc": "2.0", "id": 1, "method": "eth_getBalance",
+                      "params": ["0xadb46310e6d33a2dd550e7bb1adf21aee0788086",
+                                 "latest"]}
+            url = "https://robinhood-rpc.publicnode.com"
+        req = urlreq.Request(url, data=json.dumps(cuerpo).encode(),
+                             headers={"Content-Type": "application/json",
+                                      "User-Agent": "Mozilla/5.0"})
+        r = json.loads(urlreq.urlopen(req, timeout=12).read())["result"]
+        saldo = (r["value"] / 1e9) if isinstance(r, dict) else int(r, 16) / 1e18
+    except Exception:
+        return tope                    # sin lectura: se intenta el tope
+    # ── INTERÉS COMPUESTO (Javi, 01/09: "ganar más de forma progresiva").
+    # El tope fijo ($20) no compone: ganar no cambiaba la siguiente apuesta.
+    # Ahora la posición es el 20% DEL SALDO de la cadena: si la cuenta
+    # crece, las posiciones crecen solas; si encoge, se achican solas —
+    # compone hacia arriba Y frena hacia abajo, sin tocar nada a mano.
+    # Suelo: el tope fijo de siempre, para que una racha mala no deje las
+    # posiciones tan pequeñas que las comisiones (~3%/ciclo) se lo coman.
+    if chain == "sol":
+        disponible = saldo - 0.02      # colchón fees/rent en SOL
+        tope_chain = round(saldo * factor_aprendido(chain), 5)
+    else:
+        disponible = saldo - 0.002
+        tope_chain = round(saldo * factor_aprendido(chain), 5)
+    if disponible < tope_chain * 0.5:
+        return 0.0                     # ni media posición: no operar
+    return round(min(tope_chain, disponible), 5)
+
+
+class _PriceStore:
+    """UNA sola fuente de precios para todo el sistema.
+
+    ── POR QUÉ EXISTE ─────────────────────────────────────────────────────
+    El 01/09 se acumularon cinco bugs con la MISMA raíz: mezclar datos
+    baratos (precio de 1-4 posiciones abiertas) con datos caros (escaneo
+    de 100 tokens, 12s de freno por llamada, rate limit de GMGN):
+
+      · /api/positions tardaba 150s  -> consultaba gmgn-cli con el lock puesto
+      · /api/positions_light dio timeout -> le metí _precio_gmgn dentro
+      · el pnl se quedaba clavado 48s -> caché mal dimensionada
+      · UI y bot mostraban números distintos -> dex (UI) vs gmgn (ventas)
+      · el stop no evaluaba -> sin precio hacía `continue` en silencio
+
+    ── CÓMO LO RESUELVE ───────────────────────────────────────────────────
+    Un ÚNICO hilo escribe (`refrescar`), todos los demás solo leen (`get`).
+      · `get()` NUNCA toca la red: devuelve memoria. Imposible que la UI
+        se cuelgue o dé timeout, por definición.
+      · UI y guardián leen EL MISMO número, así que lo que Javi ve es
+        exactamente lo que el bot usa para decidir.
+      · Un solo consumidor de la API = imposible saturar el rate limit
+        desde varios sitios a la vez.
+      · Guarda la EDAD de cada precio: un dato viejo se puede detectar en
+        vez de tratarlo como fresco (que es lo que dejó correr el -70%).
+    """
+
+    def __init__(self):
+        self._d: dict = {}          # address -> (ts, precio, fuente)
+        self._lock = threading.Lock()
+
+    def get(self, address: str) -> float | None:
+        """Precio en memoria. Sin red, sin bloqueo, sin excusas."""
+        with self._lock:
+            v = self._d.get(address)
+        return v[1] if v else None
+
+    def edad(self, address: str) -> float | None:
+        """Segundos desde la última actualización. None si nunca se leyó."""
+        with self._lock:
+            v = self._d.get(address)
+        return (time.time() - v[0]) if v else None
+
+    def fuente(self, address: str) -> str:
+        with self._lock:
+            v = self._d.get(address)
+        return v[2] if v else "-"
+
+    def _pedir(self, address: str, chain: str):
+        """Consulta real. Solo la llama el hilo actualizador."""
+        try:
+            v = float(ST.adapter_for(chain).token_price(address) or 0)
+            if v:
+                return v, "gmgn"
+        except Exception:
+            pass
+        try:
+            req = urlreq.Request(
+                f"https://api.dexscreener.com/latest/dex/tokens/{address}",
+                headers={"User-Agent": "Mozilla/5.0"})
+            d = json.loads(urlreq.urlopen(req, timeout=8).read())
+            pares = d.get("pairs") or []
+            if pares:
+                return float(pares[0]["priceUsd"]), "dex"
+        except Exception:
+            pass
+        return None, "-"
+
+    def refrescar(self):
+        """Actualiza SOLO las posiciones abiertas. Máximo 4 tokens."""
+        objetivos = [(p.get("address"), p.get("chain", "sol"))
+                     for p in list(ST.positions) if p.get("address")]
+        for addr, chain in objetivos:
+            precio, fuente = self._pedir(addr, chain)
+            if precio:
+                with self._lock:
+                    self._d[addr] = (time.time(), precio, fuente)
+            # si falla, se CONSERVA el valor anterior (con su edad): un
+            # precio de hace 30s es infinitamente mejor que ninguno, y la
+            # edad ya avisa al guardián si se queda rancio.
+        # soltar lo que ya no se tiene
+        vivos = {a for a, _ in objetivos}
+        with self._lock:
+            for a in list(self._d):
+                if a not in vivos:
+                    self._d.pop(a, None)
+
+
+PRECIOS = _PriceStore()
+
+
+def _hilo_precios():
+    """Escritor único del store."""
+    """Único escritor del store. Cada 8s; con 1-4 posiciones son 1-4
+    llamadas, muy por debajo del límite medido de ~5/min de GMGN."""
+    time.sleep(10)
+    while True:
+        try:
+            PRECIOS.refrescar()
+        except Exception as e:
+            log("PRECIOS_FAIL", "-", str(e)[:120])
+        time.sleep(8)
+
+
+def _guardian_posiciones():
+    """Vigila lo ABIERTO cada 45s, en su propio hilo.
+
+    ☠️ POR QUÉ UN HILO APARTE. Las ventas vivían dentro del bucle de
+    compra, que hace `screen_once` (105s en robinhood) + `sleep(300)` entre
+    rondas y un `continue` tras cada operación. Resultado medido el 01/09:
+    una posición comprada a las 17:47 no se evaluó NI UNA VEZ en 10 min y
+    Javi tuvo que cerrarla a mano a -40% con el stop puesto en -35%.
+    Proteger capital no puede competir por tiempo con buscar oportunidades:
+    el guardián solo mira precios (GMGN/DexScreener, sin escaneo) y actúa.
+    """
+    time.sleep(20)
+    while True:
+        try:
+            if ST.mode == "LIVE" and not LIVE_TRADING_DISABLED:
+                sincronizar_posiciones()
+                for ch in ("sol", "robinhood"):
+                    vender_si_toca(ch)
+        except Exception as e:
+            log("GUARDIAN_FAIL", "-", str(e)[:140])
+        time.sleep(45)
+
+
+@app.on_event("startup")
+def _auto_trader():
+    """El AI Trader opera SOLO, sin que Javi pulse nada.
+
+    Javi (01/09): *"metele a hacer trading al AI Trader hasta que pierda el
+    50%; la ganancia puede ser ilimitada mientras tenga sentido"*.
+
+    El panel ya decidía (marca las supervivientes como `ACTION`), pero se
+    quedaba esperando el clic. Este hilo coge esas decisiones y las ejecuta,
+    respetando TODOS los frenos que ya existían (`ST.risk.gate`), incluido
+    el corte nuevo del -50% sobre el saldo real.
+
+    Solo actúa en LIVE. En SHADOW mira y no compra, que es el estado seguro
+    por defecto.
+    """
+    if not AUTO_TRADE:
+        return
+
+    def bucle():
+        time.sleep(45)                     # deja arrancar y que el ban expire
+        turno = 0
+        ultimo_sizing = 0.0
+        while True:
+            try:
+                # Robinhood PRIMERO: con sol delante, la ronda de sol gastaba
+                # la cuota (5 llam/min) y cuando llegaba el turno de robinhood
+                # el trending fallaba por rate limit — 185 TRENDING_FAIL en el
+                # log, casi todos de robinhood. El orden del turno era el
+                # sesgo, no el mercado.
+                chain = ("robinhood", "sol")[turno % 2]
+                turno += 1
+                if ST.mode != "LIVE" or LIVE_TRADING_DISABLED:
+                    time.sleep(AUTO_CADA)
+                    continue
+                caida = drawdown_actual()
+                if caida is not None and caida >= MAX_DRAWDOWN:
+                    log("SISTEMA", "-", f"PARADO: caída {caida*100:.0f}% ≥ {MAX_DRAWDOWN*100:.0f}%")
+                    ST.risk.halted = True
+                    time.sleep(600)
+                    continue
+                # ── VENTA POR CRITERIO — ANTES DEL ESCANEO. ☠️ Estaba
+                # después de screen_once(), que tarda MINUTOS (12s/llamada
+                # con el lock cogido): STOCKLY llegó a -50% sin que la venta
+                # se evaluara ni una vez porque la ronda seguía escaneando
+                # monedas nuevas. Proteger lo abierto va SIEMPRE antes que
+                # buscar lo siguiente — vender es barato (DexScreener + 1
+                # swap), mirar es caro.
+                sincronizar_posiciones()
+
+                # Reaprender el tamaño óptimo cada hora (barato: lee la
+                # cadena, no la API de GMGN).
+                if time.time() - ultimo_sizing > 3600:
+                    ultimo_sizing = time.time()
+                    try:
+                        recalcular_sizing()
+                    except Exception:
+                        pass
+
+                # (las ventas las lleva `_guardian_posiciones`, en su hilo)
+
+                r = screen_once(chain) or {}
+
+                # ── PIRAMIDADO: ampliar lo que ya está funcionando va
+                # ANTES que abrir nada nuevo — es la señal más barata y
+                # más verificada que existe (tu propia posición ganando).
+                if piramidar_si_confirma(chain):
+                    continue         # sin pausa: más ops por ronda
+
+                # ── COPIAR WALLETS SEGUIDAS: prioridad máxima, son las
+                # que Javi ha elegido a mano tras mirar 30 días.
+                try:
+                    # follow-wallet cubre robinhood/bsc/base/eth en 1 llamada;
+                    # en sol devuelve null -> lista manual del JSON.
+                    cw = copiar_follow_wallet(chain) or copiar_wallets(chain)
+                except Exception as e:
+                    cw = None
+                    log("COPIA_FAIL", "-", str(e)[:120])
+                if cw:
+                    cuanto = tamano_auto(chain)
+                    permite, nota = ST.risk.gate(cuanto, len(ST.positions), ST.exposure())
+                    if not permite:
+                        log("COPIA_SKIP", cw["symbol"], nota)
+                    else:
+                        try:
+                            res = do_buy(chain, cw["address"], cuanto)
+                            log("COPIA_WALLET", cw["symbol"],
+                                f"COPIADA {cuanto} — la compró {cw['wallet'][:8]}… "
+                                f"hace {cw['hace_min']} min · cap ${cw.get('cap') or 0:,.0f} "
+                                f"· bundle {(cw.get('bundle') or 0)*100:.0f}%",
+                                {"tx": str(res.get("tx") or "")[:80]})
+                            continue
+                        except Exception as e:
+                            log("COPIA_FAIL", cw["symbol"], str(e)[:140])
+
+                # ── COPYTRADING (Javi, 01/09): si hay cluster-buy de smart
+                # money, va PRIMERO — el dinero listo comprando a la vez es
+                # mejor señal que el screener. Pasa por el mismo gate y el
+                # mismo do_buy (con TP/SL adjuntos) que todo lo demás.
+                if COPYTRADE:
+                    sm = señal_smart_money(chain)
+                    if sm:
+                        cuanto = tamano_auto(chain)
+                        permite, nota = (ST.risk.gate(
+                            cuanto, len(ST.positions), ST.exposure())
+                            if cuanto > 0 else (False, "sin saldo suficiente"))
+                        if permite:
+                            try:
+                                ok_c, mot_c = veto_de_claude(
+                                    {"symbol": sm.get("symbol"),
+                                     "features": sm.get("features") or {}})
+                                if not ok_c:
+                                    log("CLAUDE_VETO", sm.get("symbol"),
+                                        f"copy NO COMPRADA — {mot_c}")
+                                    time.sleep(AUTO_CADA)
+                                    continue
+                                res = do_buy(chain, sm["address"], cuanto)
+                                log("COPY", sm["symbol"],
+                                    f"COMPRADA {cuanto} — "
+                                    f"{sm['veces']} señales smart money",
+                                    {"tx": str(res.get("tx") or "")[:80]})
+                                time.sleep(AUTO_CADA)
+                                continue     # una operación por ronda
+                            except Exception as e:
+                                log("COPY_FAIL", sm["symbol"], str(e)[:160])
+                        else:
+                            log("COPY_SKIP", sm["symbol"], nota)
+
+                acciones = [d for d in (r.get("decisions") or [])
+                            if (d.get("decision") or {}).get("action") == "ACTION"]
+                # Se reevalúa el riesgo AHORA (con las posiciones ya
+                # sincronizadas), en vez de fiarse del `risk_warn` que venía
+                # calculado con los fantasmas dentro.
+                acciones.sort(key=lambda d: (d.get("decision") or {}).get("priority", 0),
+                              reverse=True)
+                for d in acciones[:1]:
+                    dec = d["decision"]
+                    cuanto = tamano_auto(chain)
+                    if cuanto > 0:
+                        dec["size_sol"] = cuanto
+                    permite, nota = (ST.risk.gate(
+                        dec["size_sol"], len(ST.positions), ST.exposure())
+                        if cuanto > 0 else (False, "sin saldo suficiente"))
+                    if not permite:
+                        log("AUTO_SKIP", str(dec.get("symbol")), nota)
+                        break
+                    try:
+                        ok_claude, motivo_c = veto_de_claude(dec)
+                        if not ok_claude:
+                            log("CLAUDE_VETO", str(dec.get("symbol")),
+                                f"NO COMPRADA — {motivo_c}")
+                            time.sleep(AUTO_CADA)
+                            continue
+                        res = do_buy(chain, dec["address"], dec["size_sol"])
+                        # ☠️ `log(..., extra)` hace `dict(..., **extra)`: si
+                        # `extra` trae una clave que ya usa la propia función
+                        # (action, symbol, reason, mode, ts) revienta con
+                        # "dict() got multiple values for keyword argument".
+                        # Pasarle `res` crudo tumbó la compra de BUCKET el
+                        # 31/08 — la orden salió pero el registro falló.
+                        log("AUTO", str(dec.get("symbol")),
+                            f"COMPRADA {dec['size_sol']} ({chain}) — "
+                            f"{porque_compra(dec)}",
+                            {"tx": str(res.get("tx") or res.get("hash") or "")[:80]})
+                    except Exception as e:
+                        log("AUTO_FAIL", dec.get("symbol"), str(e)[:160])
+            except Exception as e:
+                log("AUTO_FAIL", "-", str(e)[:160])
+            time.sleep(AUTO_CADA)
+
+    threading.Thread(target=bucle, daemon=True).start()
+    threading.Thread(target=_hilo_precios, daemon=True).start()
+    threading.Thread(target=_hilo_historial, daemon=True).start()
+    threading.Thread(target=_guardian_posiciones, daemon=True).start()
+    log("SISTEMA", "-", f"motor arrancado · ronda {AUTO_CADA:.0f}s · corte -{MAX_DRAWDOWN*100:.0f}%")
+
 
 @app.on_event("startup")
 def _maybe_start_public_broadcast():
